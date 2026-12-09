@@ -4,6 +4,7 @@ import argparse
 import asyncio
 import json
 from pathlib import Path
+import sqlite3
 
 from . import federation
 from .authorization import system_principal
@@ -192,12 +193,12 @@ def main() -> None:
                 apply=args.apply,
                 actor=args.actor,
             ))
-        except (ValueError, RuntimeError) as exc:
+        except (ValueError, RuntimeError, sqlite3.Error) as exc:
             raise SystemExit(f"rescope-legacy: {exc}") from exc
     elif args.cmd == "purge-tombstoned-vectors":
         try:
             print_json(purge_tombstoned_vectors(apply=args.apply, actor=args.actor))
-        except (ValueError, RuntimeError) as exc:
+        except (ValueError, RuntimeError, sqlite3.Error) as exc:
             raise SystemExit(f"purge-tombstoned-vectors: {exc}") from exc
 
 

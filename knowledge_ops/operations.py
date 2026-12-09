@@ -9,6 +9,7 @@ import sqlite3
 from typing import Any
 
 from .config import settings
+from .rescope_legacy import unsupported_scope_counts
 from .storage import connect, init_db, json_dumps, now
 from .text import stable_id
 
@@ -682,9 +683,6 @@ def operations_snapshot() -> dict[str, Any]:
             str(row["status"]): int(row["count"])
             for row in db.execute("SELECT status, count(*) AS count FROM deletion_outbox GROUP BY status")
         }
-        # Imported here: rescope_legacy pulls in the maintenance module.
-        from .rescope_legacy import unsupported_scope_counts
-
         unsupported_scopes = unsupported_scope_counts(db)
     readiness = worker_readiness()
     return {

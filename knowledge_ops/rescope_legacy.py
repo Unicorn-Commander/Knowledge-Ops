@@ -11,6 +11,10 @@ This module gives an operator an explicit, audited way out. Nothing is guessed:
 each unsupported scope must be named together with the supported scope it
 becomes. It also removes the vector projection of documents that were deleted
 through the governed path, because that deletion does not reach Qdrant.
+
+Both commands match vector points by the document's exact stored path and by
+nothing else. A looser match (path variants, document ids) could reach the
+points of another, live document, and for a deletion that is not recoverable.
 """
 
 from __future__ import annotations
@@ -24,7 +28,6 @@ from typing import Any, Iterable, Mapping
 import httpx
 
 from .config import settings
-from .retag_legacy import _path_values, _read_only_connect
 from .storage import connect, record_audit
 
 # ``personal`` is not a target: a personal row needs an owner that is a verified
@@ -34,12 +37,17 @@ from .storage import connect, record_audit
 TARGET_SCOPES = ("global", "restricted")
 WIKI_COLLECTION = "knowledge_ops_wiki"
 DEFAULT_ACTOR = "cli:rescope-legacy"
-_AUDIT_PATH_LIMIT = 200
+_PATH_KEYS = ("wikipath", "path", "source_file")
 
 
 def is_supported_scope(scope: str | None) -> bool:
+    """True when the read rule has a branch for this scope.
+
+    An empty scope counts as supported: the read rule treats it as restricted,
+    so such a row is not locked away from administrators.
+    """
     value = str(scope or "")
-    return value in ("global", "personal", "restricted") or value.startswith(
+    return value in ("", "global", "personal", "restricted") or value.startswith(
         "workspace:"
     )
 
@@ -51,6 +59,7 @@ class RescopeRow:
     scope: str
     owner: str
     target: str
+    tombstoned: bool
 
 
 @dataclass(frozen=True)
@@ -69,6 +78,10 @@ class RescopePlan:
             for (scope, owner, target), count in sorted(counts.items())
         ]
 
+    @property
+    def label(self) -> str:
+        return ",".join(f"{source}->{target}" for source, target in self.mapping)
+
 
 def parse_mapping(items: Iterable[str]) -> dict[str, str]:
     """Parse ``FROM=TO`` pairs as given on the command line."""
@@ -85,10 +98,11 @@ def parse_mapping(items: Iterable[str]) -> dict[str, str]:
 
 
 def validate_mapping(mapping: Mapping[str, str]) -> dict[str, str]:
+    """Check a mapping. Source scopes are compared exactly as stored."""
     clean: dict[str, str] = {}
     for source, target in mapping.items():
-        source, target = str(source or "").strip(), str(target or "").strip()
-        if not source:
+        source, target = str(source or ""), str(target or "").strip()
+        if not source.strip():
             raise ValueError("source scope must not be empty")
         if is_supported_scope(source):
             raise ValueError(
@@ -100,6 +114,16 @@ def validate_mapping(mapping: Mapping[str, str]) -> dict[str, str]:
             )
         clean[source] = target
     return clean
+
+
+def _read_only_connect() -> sqlite3.Connection:
+    database_path = settings.db_path.expanduser().resolve()
+    if not database_path.is_file():
+        raise ValueError(f"configured SQLite database does not exist: {database_path}")
+    db = sqlite3.connect(f"{database_path.as_uri()}?mode=ro", uri=True, timeout=30)
+    db.row_factory = sqlite3.Row
+    db.execute("PRAGMA busy_timeout=30000")
+    return db
 
 
 def unsupported_scope_counts(db: sqlite3.Connection) -> dict[str, int]:
@@ -122,7 +146,8 @@ def build_plan(mapping: Mapping[str, str]) -> RescopePlan:
         rows: list[RescopeRow] = []
         for source in sorted(clean):
             for row in db.execute(
-                "SELECT id, path, scope, owner FROM wiki_docs WHERE scope=? ORDER BY id",
+                """SELECT id, path, scope, owner, lifecycle_state
+                   FROM wiki_docs WHERE scope=? ORDER BY id""",
                 (source,),
             ):
                 rows.append(
@@ -132,6 +157,7 @@ def build_plan(mapping: Mapping[str, str]) -> RescopePlan:
                         scope=str(row["scope"]),
                         owner=str(row["owner"]),
                         target=clean[source],
+                        tombstoned=str(row["lifecycle_state"]) == "tombstoned",
                     )
                 )
     return RescopePlan(
@@ -145,17 +171,9 @@ def build_plan(mapping: Mapping[str, str]) -> RescopePlan:
     )
 
 
-def _document_filter(doc_id: str, path: str) -> dict[str, Any]:
-    """Match every vector point that belongs to one wiki document."""
-    paths = _path_values(path)
-    clauses: list[dict[str, Any]] = [
-        {"key": key, "match": {"any": paths}}
-        for key in ("wikipath", "path", "source_file", "source_uri", "uri")
-    ]
-    clauses.extend(
-        {"key": key, "match": {"value": doc_id}} for key in ("doc_id", "document_id")
-    )
-    return {"should": clauses}
+def _document_filter(path: str) -> dict[str, Any]:
+    """Match the vector points whose payload names exactly this stored path."""
+    return {"should": [{"key": key, "match": {"value": path}} for key in _PATH_KEYS]}
 
 
 def _wiki_collections() -> list[str]:
@@ -178,43 +196,71 @@ async def _count(client: httpx.AsyncClient, collection: str, flt: dict[str, Any]
         f"{_points_url(collection)}/count", json={"exact": True, "filter": flt}
     )
     response.raise_for_status()
-    return int(response.json()["result"]["count"])
+    try:
+        return int(response.json()["result"]["count"])
+    except (KeyError, TypeError, ValueError) as exc:
+        raise RuntimeError("unexpected Qdrant count response") from exc
 
 
-async def sync_qdrant_scopes(rows: Iterable[RescopeRow]) -> dict[str, Any]:
-    """Set the ``scope`` payload of each row's points, only where it still is the old scope."""
+def _run_qdrant(coroutine: Any) -> Any:
+    try:
+        return asyncio.run(coroutine)
+    except (httpx.HTTPError, httpx.InvalidURL) as exc:
+        raise RuntimeError(f"Qdrant request failed ({type(exc).__name__})") from exc
+
+
+async def sync_qdrant_scopes(
+    rows: Iterable[RescopeRow], *, apply: bool
+) -> dict[str, Any]:
+    """Bring each live row's vector points to its target scope.
+
+    A point is touched when it names the row's exact path and its ``scope``
+    payload is anything other than the target. Matching on "not the target"
+    rather than "the old scope" makes a retry converge even after a partial
+    failure or a changed mapping. Tombstoned rows are skipped: their points
+    still hold deleted text and must be purged, never widened.
+    """
     rows = tuple(rows)
+    live = [row for row in rows if not row.tombstoned]
+    result: dict[str, Any] = {
+        "enabled": bool(settings.enable_qdrant),
+        "collections": [],
+        "documents": 0,
+        "points": 0,
+        "skipped_tombstoned": len(rows) - len(live),
+    }
     if not settings.enable_qdrant:
-        return {"enabled": False, "collections": [], "documents": 0, "points": 0}
+        return result
     collections = _wiki_collections()
+    documents = 0
     points = 0
     async with httpx.AsyncClient(timeout=20) as client:
-        for row in rows:
+        for row in live:
             flt = {
-                "must": [
-                    {"key": "scope", "match": {"value": row.scope}},
-                    _document_filter(row.id, row.path),
-                ]
+                "must": [_document_filter(row.path)],
+                "must_not": [{"key": "scope", "match": {"value": row.target}}],
             }
+            matched = 0
             for collection in collections:
-                matched = await _count(client, collection, flt)
-                if not matched:
+                count = await _count(client, collection, flt)
+                if not count:
                     continue
-                response = await client.post(
-                    f"{_points_url(collection)}/payload?wait=true",
-                    json={"payload": {"scope": row.target}, "filter": flt},
-                )
-                response.raise_for_status()
+                matched += count
+                if apply:
+                    response = await client.post(
+                        f"{_points_url(collection)}/payload?wait=true",
+                        json={"payload": {"scope": row.target}, "filter": flt},
+                    )
+                    response.raise_for_status()
+            if matched:
+                documents += 1
                 points += matched
-    return {
-        "enabled": True,
-        "collections": collections,
-        "documents": len(rows),
-        "points": points,
-    }
+    result.update({"collections": collections, "documents": documents, "points": points})
+    return result
 
 
-def _apply_sqlite(plan: RescopePlan) -> int:
+def _apply_sqlite(plan: RescopePlan, actor: str, qdrant_points: int) -> int:
+    """Change the rows and write their audit events in one transaction."""
     updated = 0
     with connect() as db:
         db.execute("BEGIN IMMEDIATE")
@@ -230,7 +276,23 @@ def _apply_sqlite(plan: RescopePlan) -> int:
                 "UPDATE wiki_docs SET scope=? WHERE id=? AND scope=?",
                 (row.target, row.id, row.scope),
             )
+            record_audit(
+                actor,
+                "wiki.rescope_legacy",
+                row.path,
+                "success",
+                {"doc_id": row.id, "from": row.scope, "to": row.target},
+                db=db,
+            )
             updated += 1
+        record_audit(
+            actor,
+            "wiki.rescope_legacy.run",
+            plan.label,
+            "success",
+            {"documents": updated, "qdrant_points": qdrant_points},
+            db=db,
+        )
     return updated
 
 
@@ -245,68 +307,57 @@ def rescope_legacy(
     With an empty mapping this only reports the unsupported scopes in use.
     """
     plan = build_plan(mapping)
+    actor = str(actor or "").strip()
     result: dict[str, Any] = {
         "mode": "apply" if apply else "dry-run",
         "mapping": dict(plan.mapping),
         "rows": len(plan.rows),
+        "tombstoned_rows": sum(1 for row in plan.rows if row.tombstoned),
         "groups": plan.groups,
         "unmapped_unsupported": dict(plan.unmapped),
     }
     if not apply:
         result["would_update"] = len(plan.rows)
+        result["qdrant"] = _run_qdrant(sync_qdrant_scopes(plan.rows, apply=False))
         return result
-    if not str(actor or "").strip():
+    if not actor:
         raise ValueError("actor must not be empty")
     if not plan.rows:
-        result.update(
-            {
-                "updated": 0,
-                "qdrant": {
-                    "enabled": bool(settings.enable_qdrant),
-                    "collections": [],
-                    "documents": 0,
-                    "points": 0,
-                },
-            }
-        )
+        result["updated"] = 0
+        result["qdrant"] = _run_qdrant(sync_qdrant_scopes((), apply=False))
         return result
 
-    # Qdrant first, as in retag-legacy: if the external projection fails, the
-    # SQLite rows are untouched and a retry is complete and idempotent.
+    # Qdrant first: if the external projection fails, SQLite is untouched, the
+    # rows stay in the next plan, and a retry brings every point to the target.
     try:
-        result["qdrant"] = asyncio.run(sync_qdrant_scopes(plan.rows))
-    except httpx.HTTPError as exc:
-        raise RuntimeError(
-            f"Qdrant request failed ({type(exc).__name__}); nothing was written to SQLite"
-        ) from exc
-    result["updated"] = _apply_sqlite(plan)
-    for source, target in plan.mapping:
-        paths = sorted(row.path for row in plan.rows if row.scope == source)
-        if not paths:
-            continue
+        result["qdrant"] = _run_qdrant(sync_qdrant_scopes(plan.rows, apply=True))
+    except RuntimeError as exc:
         record_audit(
-            actor.strip(),
-            "wiki.rescope_legacy",
-            f"{source}->{target}",
-            "success",
-            {
-                "count": len(paths),
-                "paths": paths[:_AUDIT_PATH_LIMIT],
-                "paths_truncated": len(paths) > _AUDIT_PATH_LIMIT,
-            },
+            actor,
+            "wiki.rescope_legacy.run",
+            plan.label,
+            "failed",
+            {"stage": "qdrant", "error": str(exc)},
         )
+        raise RuntimeError(
+            f"{exc}; SQLite was not changed. Some vector points may already carry "
+            "the target scope: run the command again to finish."
+        ) from exc
+    result["updated"] = _apply_sqlite(plan, actor, int(result["qdrant"]["points"]))
     return result
 
 
 async def _purge_points(
-    documents: Iterable[tuple[str, str]], *, apply: bool
-) -> dict[str, Any]:
+    documents: Iterable[tuple[str, str]],
+    purged: list[tuple[str, str, int]],
+    *,
+    apply: bool,
+) -> None:
+    """Append ``(doc_id, path, points)`` to ``purged`` as each document is done."""
     collections = _wiki_collections()
-    matched_documents = 0
-    points = 0
     async with httpx.AsyncClient(timeout=20) as client:
         for doc_id, path in documents:
-            flt = _document_filter(doc_id, path)
+            flt = _document_filter(path)
             found = 0
             for collection in collections:
                 count = await _count(client, collection, flt)
@@ -320,13 +371,7 @@ async def _purge_points(
                     )
                     response.raise_for_status()
             if found:
-                matched_documents += 1
-                points += found
-    return {
-        "collections": collections,
-        "documents_with_points": matched_documents,
-        "points": points,
-    }
+                purged.append((doc_id, path, found))
 
 
 def purge_tombstoned_vectors(
@@ -335,40 +380,58 @@ def purge_tombstoned_vectors(
     """Delete the wiki vector points of documents that are already tombstoned.
 
     The governed deletion clears the SQLite body, its versions and its full-text
-    rows, but it does not reach Qdrant. This removes what is left there. It only
-    looks at documents whose ``lifecycle_state`` is ``tombstoned`` and only at
-    the wiki collection. A dry run counts the points and deletes nothing.
+    rows, but it does not reach Qdrant. This removes what is left there, in the
+    wiki collection only. A point is deleted when its payload names the exact
+    stored path of a tombstoned row. A tombstoned row whose path a live row also
+    holds is skipped. A dry run counts the points and deletes nothing.
     """
+    actor = str(actor or "").strip()
     with _read_only_connect() as db:
-        documents = [
+        live_paths = {
+            str(row["path"])
+            for row in db.execute(
+                "SELECT path FROM wiki_docs WHERE lifecycle_state != 'tombstoned'"
+            )
+        }
+        tombstoned = [
             (str(row["id"]), str(row["path"]))
             for row in db.execute(
                 "SELECT id, path FROM wiki_docs WHERE lifecycle_state='tombstoned' ORDER BY id"
             )
         ]
+    documents = [(doc_id, path) for doc_id, path in tombstoned if path not in live_paths]
     result: dict[str, Any] = {
         "mode": "apply" if apply else "dry-run",
-        "tombstoned_documents": len(documents),
+        "tombstoned_documents": len(tombstoned),
+        "skipped_live_path": len(tombstoned) - len(documents),
         "enabled": bool(settings.enable_qdrant),
+        "collections": [],
+        "documents_with_points": 0,
+        "points": 0,
     }
     if not settings.enable_qdrant:
-        result.update({"collections": [], "documents_with_points": 0, "points": 0})
         return result
-    if apply and not str(actor or "").strip():
+    if apply and not actor:
         raise ValueError("actor must not be empty")
+    result["collections"] = _wiki_collections()
+    purged: list[tuple[str, str, int]] = []
     try:
-        result.update(asyncio.run(_purge_points(documents, apply=apply)))
-    except httpx.HTTPError as exc:
-        raise RuntimeError(f"Qdrant request failed ({type(exc).__name__})") from exc
-    if apply and result["points"]:
-        record_audit(
-            actor.strip(),
-            "wiki.purge_tombstoned_vectors",
-            WIKI_COLLECTION,
-            "success",
-            {
-                "documents": result["documents_with_points"],
-                "count": result["points"],
-            },
-        )
+        _run_qdrant(_purge_points(documents, purged, apply=apply))
+    finally:
+        # Also after a failure part-way: what was deleted is still recorded.
+        if apply:
+            for doc_id, path, count in purged:
+                record_audit(
+                    actor,
+                    "wiki.purge_tombstoned_vectors",
+                    path,
+                    "success",
+                    {"doc_id": doc_id, "points": count, "collection": WIKI_COLLECTION},
+                )
+    result.update(
+        {
+            "documents_with_points": len(purged),
+            "points": sum(count for _, _, count in purged),
+        }
+    )
     return result

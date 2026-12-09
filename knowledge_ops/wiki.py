@@ -822,6 +822,11 @@ def tombstone_doc(doc_id_or_path: str, *, principal: Principal, reason: str) -> 
             raise AuthorizationError("global document deletion requires knowledge-admin")
         if doc["scope"] == "personal" and not principal.is_admin and doc["owner"].lower() not in principal.identities:
             raise AuthorizationError("personal document deletion requires its owner")
+        if doc["scope"] not in ("global", "personal") and not principal.is_admin:
+            # The write path only creates global and personal documents. Any other
+            # scope is a legacy row (see rescope-legacy), and only an administrator
+            # may delete it, whatever read scope the caller holds.
+            raise AuthorizationError("restricted document deletion requires knowledge-admin")
         existing_event = db.execute(
             "SELECT * FROM deletion_events WHERE doc_id=? ORDER BY deleted_at DESC LIMIT 1", (doc["id"],)
         ).fetchone()

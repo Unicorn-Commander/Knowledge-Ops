@@ -93,14 +93,29 @@ knowledge-ops rescope-legacy --map legal=restricted --map infrastructure=global 
 ```
 
 Each `--map FROM=TO` names one unsupported scope and the supported scope it
-becomes. `TO` is `global` (every reader) or `restricted` (administrators and
-holders of `read:knowledge:restricted`). Nothing is guessed: a scope that is not
-named stays as it is and is reported under `unmapped_unsupported`. Without
-`--apply` the command prints the plan and writes nothing. An apply updates the
-wiki collection's `scope` payload in Qdrant first, then SQLite in one
-transaction, and records one `wiki.rescope_legacy` audit event per mapped scope.
-Take a backup first. Run it once the API and worker are on a release that has
-this command.
+becomes. Nothing is guessed: a scope that is not named stays as it is and is
+reported under `unmapped_unsupported`. Without `--apply` the command prints the
+plan, counts the vector points it would change, and writes nothing.
+
+Choose the target with care, because the write path cannot change it afterwards:
+
+- `global` makes the document readable by every reader of global documents.
+- `restricted` makes it readable by administrators and by any token that holds
+  `read:knowledge:restricted`. A restricted row that has no workspace binding is
+  readable by every such holder on the install. A restricted wiki document
+  cannot be edited or superseded, because the write path only accepts `global`
+  and `personal`; it can only be read and deleted, and only an administrator may
+  delete it. Use it as the step before a deletion or for an archive.
+
+An apply sets the `scope` payload of each live document's points in the
+`knowledge_ops_wiki` collection first, then updates SQLite and writes the audit
+events in one transaction: one `wiki.rescope_legacy` event per document and one
+`wiki.rescope_legacy.run` event for the run. If Qdrant fails part-way, SQLite is
+left untouched and a `failed` run event is recorded; some points may already
+carry the target scope, so run the command again to finish. A retry converges on
+the mapping given last. Rows that are already tombstoned are rescoped in SQLite
+but their vector points are left alone, because those points still hold the
+deleted text: purge them instead. Take a backup first.
 
 A governed deletion clears the document body, its versions and its full-text
 rows, but it does not remove the document's vector points. After deleting
@@ -112,8 +127,14 @@ knowledge-ops purge-tombstoned-vectors            # counts points, deletes nothi
 knowledge-ops purge-tombstoned-vectors --actor ops@example.com --apply
 ```
 
-It looks only at documents whose lifecycle state is `tombstoned` and only at the
-`knowledge_ops_wiki` collection.
+It considers only rows whose lifecycle state is `tombstoned`, and deletes, in the
+`knowledge_ops_wiki` collection only, the points whose payload names that row's
+exact stored path (`wikipath`, `path` or `source_file`). It does not match path
+variants or document ids, so it cannot reach another document's points; the cost
+is that points indexed under a different path form are left in place and show up
+as a tombstoned document with no points. A deleted path that has since been
+published again belongs to the live document and is not touched. Each purged
+document gets a `wiki.purge_tombstoned_vectors` audit event.
 
 ## Identity Ownership
 
