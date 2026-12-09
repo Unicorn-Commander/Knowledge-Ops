@@ -119,8 +119,11 @@ def verify_brigade_jwt(token: Optional[str]) -> dict:
     except Exception as exc:  # pyjwt raises a family of exceptions; collapse to AuthError
         raise AuthError("invalid_token") from exc
 
+    # Fail closed: an empty (or unset) trusted-issuer list means no issuer is
+    # trusted, so every token is rejected; the issuer check is never skipped
+    # (KO-EMPTY-ISSUERS-1).
     iss = claims.get("iss")
-    if settings.mcp_trusted_issuers and iss not in settings.mcp_trusted_issuers:
+    if not settings.mcp_trusted_issuers or iss not in settings.mcp_trusted_issuers:
         raise AuthError("untrusted_issuer")
     return claims
 

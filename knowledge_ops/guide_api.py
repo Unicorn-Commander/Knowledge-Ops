@@ -14,7 +14,7 @@ is caller input; it is percent-encoded into the upstream path so it can never
 traverse out of ``/api/v1/agents/``.
 
 Upstream error contract (stable strings the frontend keys on):
-``503 guide-not-configured`` (no key), ``502 guide-billing`` (upstream 402),
+``503 guide-not-configured`` (no key or no URL), ``502 guide-billing`` (upstream 402),
 ``502 guide-upstream`` (any other upstream failure/undecodable reply),
 ``504 guide-timeout`` (upstream slower than the 60s chat / 15s list budget).
 """
@@ -57,7 +57,10 @@ def _brigade_base() -> str:
 
 
 def _configured() -> bool:
-    return bool(settings.brigade_key.strip())
+    # Both parts must be present: with an unset URL there is no upstream to send
+    # the key to, so a key alone is not configured, and /kb.guide.info and the
+    # call routes can never drift apart (KO-EMPTY-ISSUERS-1 follow-up).
+    return bool(settings.brigade_key.strip() and settings.brigade_url.strip())
 
 
 def _require_configured() -> None:
@@ -212,8 +215,9 @@ class GuideChatRequest(BaseModel):
 def kb_guide_info(principal: GuidePrincipal) -> dict:
     """Whether the Guide is wired up, and the configured default agent.
 
-    Cheap and local — no upstream call, and (like every response here) never
-    the key itself.
+    Cheap and local, no upstream call, and (like every response here) never the
+    key itself. ``configured`` reuses the same predicate the call routes gate on,
+    so a key without a URL (no upstream to reach) reports the Guide as off.
     """
     principal.require("read:knowledge")
     return {

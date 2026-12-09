@@ -137,6 +137,87 @@ def test_oidc_identity_is_signature_audience_and_issuer_verified(monkeypatch):
         auth.principal_from_authorization(f"Bearer {mint('wrong-app')}")
 
 
+def test_api_empty_trusted_issuer_lists_reject_every_token(monkeypatch):
+    """KO-EMPTY-ISSUERS-1 (API path): both trusted-issuer lists empty (e.g.
+    KNOWLEDGE_OPS_API_TRUSTED_ISSUERS="" and ..._MCP_...=",") must reject every
+    token. pyjwt 2.15.0 raises InvalidIssuerError for an empty issuer container;
+    only issuer=None (the old `or None` coercion) skips the check, so both the
+    routing gate and the OIDC verifier fail closed on their own."""
+    import jwt as pyjwt
+    from cryptography.hazmat.primitives.asymmetric import rsa
+    import knowledge_ops.authorization as auth
+    import knowledge_ops.brigade_auth as ba
+    import knowledge_ops.config as config
+
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    public = json.loads(pyjwt.algorithms.RSAAlgorithm.to_jwk(key.public_key()))
+    public.update({"kid": "oidc-test", "alg": "RS256", "use": "sig"})
+    monkeypatch.setattr(auth, "_fetch_oidc_keys", lambda: {"oidc-test": public})
+    monkeypatch.setattr(auth, "_oidc_keys", {}, raising=False)
+    monkeypatch.setattr(auth, "_oidc_fetched_at", 0.0, raising=False)
+    monkeypatch.setattr(ba, "_fetch_jwks", lambda: {"oidc-test": public})
+    monkeypatch.setattr(ba, "_jwks_keys", {}, raising=False)
+    monkeypatch.setattr(ba, "_jwks_fetched_at", 0.0, raising=False)
+    monkeypatch.setattr(config.settings, "api_expected_audience", "knowledge-ops")
+
+    def mint(issuer: str) -> str:
+        current = int(time.time())
+        return pyjwt.encode({
+            "iss": issuer, "aud": "knowledge-ops", "sub": "user-1",
+            "iat": current, "exp": current + 300,
+        }, key, algorithm="RS256", headers={"kid": "oidc-test"})
+
+    # both lists parse to [] from "" and ","; the exact reported misconfig
+    for raw_api, raw_mcp in (("", ""), ("", ","), (",", ",")):
+        monkeypatch.setattr(config.settings, "api_trusted_issuers",
+                            [i.strip() for i in raw_api.split(",") if i.strip()])
+        monkeypatch.setattr(config.settings, "mcp_trusted_issuers",
+                            [i.strip() for i in raw_mcp.split(",") if i.strip()])
+        assert not config.settings.api_trusted_issuers and not config.settings.mcp_trusted_issuers
+        for issuer in ("https://issuer.test", "https://brigade.test"):
+            with pytest.raises(AuthorizationError, match="no trusted issuers"):
+                auth.principal_from_authorization(f"Bearer {mint(issuer)}")
+        # the OIDC verifier itself refuses to verify with an empty list, even
+        # for a token that is otherwise valid (right key, aud, all required claims)
+        with pytest.raises(AuthorizationError, match="no trusted API issuers"):
+            auth.verify_oidc_jwt(mint("https://issuer.test"))
+    # a non-empty list restores the normal path for the same token
+    monkeypatch.setattr(config.settings, "api_trusted_issuers", ["https://issuer.test"])
+    monkeypatch.setattr(config.settings, "mcp_trusted_issuers", ["https://brigade.test"])
+    principal = auth.principal_from_authorization(f"Bearer {mint('https://issuer.test')}")
+    assert principal.subject == "user-1"
+
+
+def test_api_mcp_only_issuers_do_not_open_oidc_path(monkeypatch):
+    """KO-EMPTY-ISSUERS-1 (API path): MCP issuers are configured but the API
+    issuer list is empty; an OIDC-shaped token must not fall through to
+    verification with issuer checking disabled."""
+    import jwt as pyjwt
+    from cryptography.hazmat.primitives.asymmetric import rsa
+    import knowledge_ops.authorization as auth
+    import knowledge_ops.config as config
+
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    public = json.loads(pyjwt.algorithms.RSAAlgorithm.to_jwk(key.public_key()))
+    public.update({"kid": "oidc-test", "alg": "RS256", "use": "sig"})
+    monkeypatch.setattr(auth, "_fetch_oidc_keys", lambda: {"oidc-test": public})
+    monkeypatch.setattr(auth, "_oidc_keys", {}, raising=False)
+    monkeypatch.setattr(auth, "_oidc_fetched_at", 0.0, raising=False)
+    monkeypatch.setattr(config.settings, "api_trusted_issuers", [])
+    monkeypatch.setattr(config.settings, "mcp_trusted_issuers", ["https://brigade.test"])
+    monkeypatch.setattr(config.settings, "api_expected_audience", "knowledge-ops")
+
+    current = int(time.time())
+    oidc_token = pyjwt.encode({
+        "iss": "https://issuer.test", "aud": "knowledge-ops", "sub": "user-1",
+        "iat": current, "exp": current + 300,
+    }, key, algorithm="RS256", headers={"kid": "oidc-test"})
+    with pytest.raises(AuthorizationError, match="token issuer is not trusted"):
+        auth.principal_from_authorization(f"Bearer {oidc_token}")
+    with pytest.raises(AuthorizationError, match="no trusted API issuers"):
+        auth.verify_oidc_jwt(oidc_token)
+
+
 def test_oidc_unverified_aliases_cannot_claim_personal_records():
     import knowledge_ops.authorization as auth
 

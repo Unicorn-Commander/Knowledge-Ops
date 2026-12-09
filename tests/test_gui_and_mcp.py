@@ -549,6 +549,56 @@ def test_mcp_jwt_verifies_signature_audience_and_issuer(tmp_path, monkeypatch):
         assert denied_write.status_code == 403
 
 
+def test_mcp_empty_trusted_issuer_list_rejects_every_token(tmp_path, monkeypatch):
+    """KO-EMPTY-ISSUERS-1 (MCP path): KNOWLEDGE_OPS_MCP_TRUSTED_ISSUERS="" or
+    "," parses to [], and that must reject every token, not skip the issuer
+    check. A token that is otherwise valid (right key, aud, claims) is refused
+    401, and require_tool_principal fails the same way."""
+    import jwt as pyjwt
+    from cryptography.hazmat.primitives.asymmetric import rsa
+
+    import knowledge_ops.brigade_auth as ba
+    import knowledge_ops.config as config
+
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    pub_jwk = json.loads(pyjwt.algorithms.RSAAlgorithm.to_jwk(key.public_key()))
+    pub_jwk.update({"kid": "test-kid", "alg": "RS256", "use": "sig"})
+    monkeypatch.setattr(ba, "_fetch_jwks", lambda: {"test-kid": pub_jwk})
+    monkeypatch.setattr(ba, "_jwks_keys", {}, raising=False)
+    monkeypatch.setattr(ba, "_jwks_fetched_at", 0.0, raising=False)
+    monkeypatch.setattr(config.settings, "mcp_require_jwt", True)
+
+    def mint():
+        now = int(time.time())
+        return pyjwt.encode(
+            {"iss": "https://brigade.magicunicorn.dev", "aud": "knowledge-ops",
+             "sub": "aaron", "iat": now, "exp": now + 300, "scope": "read:knowledge"},
+            key, algorithm="RS256", headers={"kid": "test-kid"},
+        )
+
+    call = {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {"name": "list_sources", "arguments": {}}}
+    for empty_value in ("", ","):
+        monkeypatch.setattr(config.settings, "mcp_trusted_issuers",
+                            [item.strip() for item in empty_value.split(",") if item.strip()])
+        assert config.settings.mcp_trusted_issuers == [], empty_value
+        # verifier level: the trusted-issuer gate refuses a valid token
+        with pytest.raises(ba.AuthError, match="untrusted_issuer"):
+            ba.verify_brigade_jwt(mint())
+        # gate level: tools/call answers 401, not 200/500
+        with _client(tmp_path, monkeypatch, setup_auth=False) as c:
+            res = c.post("/mcp", json=call, headers={"Authorization": f"Bearer {mint()}"})
+            assert res.status_code == 401, (empty_value, res.status_code)
+        # require_tool_principal (shared with the tool-call surface) also refuses
+        from knowledge_ops.authorization import AuthorizationError, require_tool_principal
+        with pytest.raises(AuthorizationError):
+            require_tool_principal(f"Bearer {mint()}")
+    # a non-empty list still accepts the same token (the gate, not the key, changed)
+    monkeypatch.setattr(config.settings, "mcp_trusted_issuers", ["https://brigade.magicunicorn.dev"])
+    claims = ba.verify_brigade_jwt(mint())
+    assert claims["sub"] == "aaron"
+
+
 def test_mcp_jwks_cache_has_a_bounded_stale_grace(monkeypatch):
     import jwt as pyjwt
     from cryptography.hazmat.primitives.asymmetric import rsa
