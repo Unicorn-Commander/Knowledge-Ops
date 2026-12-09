@@ -268,6 +268,12 @@ def _oidc_signing_key(kid: str):
 def verify_oidc_jwt(token: str) -> dict[str, Any]:
     import jwt as pyjwt
 
+    if not settings.api_trusted_issuers:
+        # Fail closed: no trusted API issuer configured means no token can be
+        # verified. Never hand pyjwt an empty list — that disables its issuer
+        # check (KO-EMPTY-ISSUERS-1).
+        raise AuthorizationError("no trusted API issuers configured")
+
     try:
         header = pyjwt.get_unverified_header(token)
         kid = str(header.get("kid") or "")
@@ -278,7 +284,8 @@ def verify_oidc_jwt(token: str) -> dict[str, Any]:
             _oidc_signing_key(kid),
             algorithms=["RS256"],
             audience=settings.api_expected_audience,
-            issuer=settings.api_trusted_issuers or None,
+            # A list keeps pyjwt's issuer match-on-any enforcement active.
+            issuer=list(settings.api_trusted_issuers),
             options={"require": ["exp", "iat", "aud", "iss", "sub"]},
             leeway=settings.api_jwt_leeway,
         )
@@ -302,6 +309,11 @@ def principal_from_authorization(authorization: str | None, *, require_auth: boo
     except Exception as exc:
         raise AuthorizationError("malformed bearer token") from exc
     issuer = str(unverified.get("iss") or "")
+    if not settings.mcp_trusted_issuers and not settings.api_trusted_issuers:
+        # Fail closed: no trusted issuer configured at all means every token is
+        # rejected. Never fall through to the verifiers with empty allowlists —
+        # pyjwt skips issuer validation for an empty list (check fails open).
+        raise AuthorizationError("no trusted issuers configured")
     if issuer in settings.mcp_trusted_issuers:
         try:
             return principal_from_claims(verify_brigade_jwt(token))
