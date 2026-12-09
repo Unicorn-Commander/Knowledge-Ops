@@ -171,12 +171,12 @@ class Settings(BaseModel):
     falkordb_url: str = os.getenv("KNOWLEDGE_OPS_FALKORDB_URL", "redis://graph-host:6379")
     falkordb_graph: str = os.getenv("KNOWLEDGE_OPS_FALKORDB_GRAPH", "brigade_global")
     # Graph names that adapters.falkordb.classify_graph() treats as org-global
-    # (scope=global). Neutral defaults; deployments whose stores use their own
-    # graph names set this explicitly (e.g. in their compose override).
+    # (scope=global). Empty by default — fail closed: every graph is restricted
+    # unless the operator lists it here or in their compose override.
     falkordb_global_graphs: frozenset[str] = Field(default_factory=lambda: frozenset(
         g.strip().lower() for g in os.getenv(
             "KNOWLEDGE_OPS_FALKORDB_GLOBAL_GRAPHS",
-            "brigade_global,brigade_knowledge,agent_meeting_ops_canonical,contacts,research",
+            "",
         ).split(",") if g.strip()
     ))
 

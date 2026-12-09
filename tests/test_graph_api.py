@@ -346,6 +346,12 @@ def test_falkor_sample_prefers_typed_layer_and_falls_back(monkeypatch):
         ["brigade_global", "agent_meeting_ops_canonical"],
     )
     monkeypatch.setattr(config.settings, "falkordb_url", "redis://falkor.test:6379")
+    # The shipped default global set is empty (fail closed); list the graphs this
+    # test samples so classify_graph() still classifies them the way it did before.
+    monkeypatch.setattr(
+        config.settings, "falkordb_global_graphs",
+        frozenset({"brigade_global", "agent_meeting_ops_canonical"}),
+    )
 
     executed: list[tuple[str, str]] = []
 
