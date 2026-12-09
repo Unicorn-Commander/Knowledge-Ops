@@ -107,6 +107,125 @@ def test_config_defaults_carry_no_internal_hostnames(tmp_path):
     assert result.returncode == 0, result.stderr
 
 
+def test_dogfood_overlay_values_keep_every_token_accepted(tmp_path):
+    """KO-EMPTY-ISSUERS-1 / PINNING RULE (seat CLFB-1208F-59): with the bigboy
+    overlay's values, a token from each configured real issuer (Brigade MCP
+    issuer + Keycloak API issuer) is still accepted exactly as today. Locally
+    signed test key, JWKS caches pre-seeded — no network. Runs in a scrubbed
+    subprocess so the code under test is the shipped code, not this session."""
+    import os
+    import subprocess
+    import sys
+    import textwrap
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parent.parent
+    script = textwrap.dedent(
+        """
+        import json
+        import time
+
+        import jwt as pyjwt
+        from cryptography.hazmat.primitives.asymmetric import rsa
+
+        import knowledge_ops.brigade_auth as ba
+        import knowledge_ops.authorization as auth
+        import knowledge_ops.config as config
+        from knowledge_ops import __version__
+
+        # The dogfood (bigboy overlay) configuration, verbatim from
+        # docker-compose.bigboy.yml:
+        #   MCP issuer   https://brigade.magicunicorn.dev
+        #   API issuer   https://auth.magicunicorn.dev/realms/uchub
+        #   brigade URL  http://unicorn-brigade:8100
+        # A token from each issuer must verify exactly as it does today.
+        config.settings.mcp_jwks_url = "https://brigade.magicunicorn.dev/.well-known/jwks.json"
+        config.settings.mcp_expected_audience = "knowledge-ops"
+        config.settings.mcp_trusted_issuers = ["https://brigade.magicunicorn.dev"]
+        config.settings.api_oidc_jwks_url = "https://auth.magicunicorn.dev/realms/uchub/protocol/openid-connect/certs"
+        config.settings.api_expected_audience = "knowledge-ops"
+        config.settings.api_trusted_issuers = ["https://auth.magicunicorn.dev/realms/uchub"]
+        config.settings.brigade_url = "http://unicorn-brigade:8100"
+        config.settings.brigade_key = "sk-dogfood-fixture-key"
+
+        key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+        jwk = json.loads(pyjwt.algorithms.RSAAlgorithm.to_jwk(key.public_key()))
+        jwk.update({"kid": "dogfood-pin", "alg": "RS256", "use": "sig"})
+        ba._jwks_keys = {"dogfood-pin": jwk}
+        ba._jwks_fetched_at = time.time()
+        auth._oidc_keys = {"dogfood-pin": jwk}
+        auth._oidc_fetched_at = time.time()
+
+        now = int(time.time())
+        brigade_token = pyjwt.encode(
+            {"iss": "https://brigade.magicunicorn.dev", "aud": "knowledge-ops",
+             "sub": "dogfood-broker", "iat": now, "exp": now + 300,
+             "scope": "read:knowledge"},
+            key, algorithm="RS256", headers={"kid": "dogfood-pin"},
+        )
+        claims = ba.verify_brigade_jwt(brigade_token)
+        assert claims["sub"] == "dogfood-broker"
+        mcp_principal = auth.require_tool_principal(f"Bearer {brigade_token}")
+        assert mcp_principal.subject == "dogfood-broker"
+
+        oidc_token = pyjwt.encode(
+            {"iss": "https://auth.magicunicorn.dev/realms/uchub", "aud": "knowledge-ops",
+             "sub": "dogfood-user", "email": "Dogfood@Example.com",
+             "email_verified": True, "iat": now, "exp": now + 300,
+             "realm_access": {"roles": ["knowledge-reader"]}},
+            key, algorithm="RS256", headers={"kid": "dogfood-pin"},
+        )
+        api_principal = auth.principal_from_authorization(f"Bearer {oidc_token}")
+        assert api_principal.subject == "dogfood-user"
+        assert api_principal.has_scope("read:knowledge")
+        assert "dogfood@example.com" in api_principal.identities
+
+        # The overlay also pins the JWKS endpoints the app fetches from; the
+        # app must keep presenting a real User-Agent (Brigade's edge 403s the
+        # default urllib UA), and the brigade URL stays where the key is sent.
+        assert ba._USER_AGENT == f"knowledge-ops/{__version__} (+https://knowledge-ops.example.com)"
+        assert config.settings.brigade_url == "http://unicorn-brigade:8100"
+        """
+    )
+    env = {
+        "PATH": os.environ.get("PATH", ""),
+        "HOME": str(tmp_path),
+        "PYTHONPATH": str(root),
+    }
+    result = subprocess.run(
+        [sys.executable, "-c", script],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert result.returncode == 0, result.stderr
+
+
+def test_dogfood_bigboy_overlay_keeps_running_configuration_pinned():
+    """PINNING RULE (seat CLFB-1208F-59): the bigboy overlay stays byte-identical
+    after this change. Every default this branch neutralizes in config.py must be
+    re-pinned in docker-compose.bigboy.yml, or the resolved env the running
+    dogfood deployment receives would silently change. This test freezes the
+    overlay's pins for the values this branch moves (MCP issuer, API issuer,
+    brigade URL) and fails the moment a pin disappears."""
+    import re
+    from pathlib import Path
+
+    bigboy = (Path(__file__).resolve().parent.parent / "docker-compose.bigboy.yml").read_text()
+    overlay = re.search(
+        r"^\s{2}knowledge-ops:\n(.*?)^\s{2}\S", bigboy, re.DOTALL | re.MULTILINE
+    )
+    assert overlay, "knowledge-ops service block not found in docker-compose.bigboy.yml"
+    body = overlay.group(1)
+    for pin in (
+        r'KNOWLEDGE_OPS_MCP_TRUSTED_ISSUERS: "https://brigade\.magicunicorn\.dev"',
+        r'KNOWLEDGE_OPS_API_TRUSTED_ISSUERS: "https://auth\.magicunicorn\.dev/realms/uchub"',
+        r"KNOWLEDGE_OPS_BRIGADE_URL: \$\{KNOWLEDGE_OPS_BRIGADE_URL:-http://unicorn-brigade:8100\}",
+    ):
+        assert re.search(pin, body), f"bigboy overlay no longer pins: {pin}"
+
+
 def test_falkordb_global_graphs_default_fails_closed(tmp_path):
     """R2-1/R2-2: the shipped default for KNOWLEDGE_OPS_FALKORDB_GLOBAL_GRAPHS
     is an empty set, so with the env unset every graph classify_graph() sees must
