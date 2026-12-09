@@ -306,8 +306,16 @@ def test_file_index_uses_allowlisted_roots_and_skips_symlinks(tmp_path, monkeypa
         index_root(outside, owner="alice")
 
 
-def test_source_classification_is_conservative():
+def test_source_classification_is_conservative(monkeypatch):
+    import knowledge_ops.config as config
     from knowledge_ops.adapters.falkordb import classify_graph
+
+    # The shipped default global set is empty (fail closed): classify_graph only
+    # treats a graph as org-global when the operator lists it. Opt brigade_global
+    # in so this test still exercises the global branch.
+    monkeypatch.setattr(
+        config.settings, "falkordb_global_graphs", frozenset({"brigade_global"})
+    )
 
     assert classify_graph("brigade_global") == ("global", "magic-unicorn")
     assert classify_graph("contact_ops__alice_personal") == ("personal", "alice")

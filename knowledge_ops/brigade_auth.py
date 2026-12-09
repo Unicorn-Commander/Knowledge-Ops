@@ -32,7 +32,7 @@ from .config import settings
 logger = logging.getLogger("knowledge_ops.auth")
 
 # Brigade's edge (nginx) rejects the default urllib User-Agent with 403; send a real one.
-_USER_AGENT = f"knowledge-ops/{__version__} (+https://knowledge-ops.magicunicorn.dev)"
+_USER_AGENT = f"knowledge-ops/{__version__} (+https://knowledge-ops.example.com)"
 
 _jwks_lock = threading.Lock()
 _jwks_keys: dict[str, dict] = {}   # kid -> JWK dict

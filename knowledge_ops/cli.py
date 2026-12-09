@@ -36,7 +36,7 @@ async def demo() -> None:
     init_db()
     ingest_marketing_docs()
     index_root(Path.home() / "Documents", owner=_LOCAL.subject, limit=80)
-    record_metric("qwen.orchestrator.plan_seconds", 3.6, {"model": "Qwen3.6-35B-A3B", "host": "bigboy", "gpu": "3090"})
+    record_metric("qwen.orchestrator.plan_seconds", 3.6, {"model": "Qwen3.6-35B-A3B", "host": "gpu-host", "gpu": "3090"})
     res = await federation.search("What is Magic Unicorn?", scope="global", k=8, principal=_LOCAL)
     print(res.answer)
     print("\nSources used:", ", ".join(sorted({p.source for p in res.passages})))
