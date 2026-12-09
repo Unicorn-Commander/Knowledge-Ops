@@ -6,13 +6,7 @@ FROM python:3.12.14-alpine3.23@sha256:167bc85084c9df34480efc26b4528fb68feaa8a791
 # (CVE-2026-107891, fixed r24) and zlib (CVE-2026-85091, fixed 1.3.2-r1; the
 # 3.23 repository now carries 1.4-r0). Alpine keeps one version per package, so
 # a pin that goes stale fails this step loudly: bump it to the repository's.
-# 2026-12-09: the image scan turned red on 23 HIGH advisories in the base: busybox,
-# busybox-binsh and ssl_client (CVE-2026-140044, fixed r31), krb5-libs (17
-# advisories, among them CVE-2026-107364, fixed 1.22.3-r0), libcrypto3 and libssl3
-# (CVE-2026-124709, fixed 3.5.10-r0).
-RUN apk add --no-cache libuuid=2.41.6-r1 musl=1.2.5-r24 musl-utils=1.2.5-r24 zlib=1.4-r0 \
-    busybox=1.37.0-r31 busybox-binsh=1.37.0-r31 ssl_client=1.37.0-r31 \
-    krb5-libs=1.22.3-r0 libcrypto3=3.5.10-r0 libssl3=3.5.10-r0
+RUN apk add --no-cache libuuid=2.41.6-r1 musl=1.2.5-r24 musl-utils=1.2.5-r24 zlib=1.4-r0
 
 ENV PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
