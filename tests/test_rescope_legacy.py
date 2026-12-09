@@ -583,16 +583,29 @@ def test_purge_leaves_a_republished_path_alone(tmp_path, monkeypatch):
     _settings(tmp_path, monkeypatch)
     _insert()
     _tombstone("g1")
-    from knowledge_ops.wiki import upsert_doc
+    from knowledge_ops.storage import connect
+    from knowledge_ops.wiki import publish_receiver_doc
 
-    upsert_doc("global-one.md", "# back again", scope="global", owner="magic-unicorn")
+    # The receiver path archives the tombstoned row under a new path and
+    # publishes a replacement, with a new id, at the original path.
+    publish_receiver_doc(
+        "global-one.md", "# back again", scope="global", owner="magic-unicorn"
+    )
+    with connect() as db:
+        rows = {
+            str(row["path"]): str(row["lifecycle_state"])
+            for row in db.execute("SELECT path, lifecycle_state FROM wiki_docs WHERE path LIKE 'global-one%'")
+        }
+    assert rows == {"global-one.md": "active", "global-one.tombstoned-g1.md": "tombstoned"}
     import knowledge_ops.rescope_legacy as rescope
 
     fake = FakeQdrant(monkeypatch, rescope, {"knowledge_ops_wiki": _points("global-one.md", "global", 5)})
     result = rescope.purge_tombstoned_vectors(apply=True, actor="operator")
 
+    assert result["tombstoned_documents"] == 1
     assert result["points"] == 0
     assert len(fake.scopes("global-one.md")) == 5
+    assert fake.writes == []
 
 
 def test_purge_records_what_it_deleted_before_a_failure(tmp_path, monkeypatch):
