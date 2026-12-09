@@ -92,6 +92,25 @@ def test_info_unconfigured(monkeypatch):
     assert res.json() == {"configured": False, "default_agent": None}
 
 
+def test_key_without_url_is_not_configured(monkeypatch):
+    """A key with an unset URL has no upstream to send it to: the call routes
+    must stay 503 (no Brigade traffic) and /kb.guide.info must report the Guide
+    as off, matching the gate the call routes apply."""
+    monkeypatch.setattr(config.settings, "brigade_url", "")
+    monkeypatch.setattr(config.settings, "brigade_key", KEY)
+    monkeypatch.setattr(config.settings, "brigade_agent", "")
+    captured = _install_transport(monkeypatch, lambda request: httpx.Response(200, json=[]))
+    client = _client()
+    assert client.get("/kb.guide.info").json() == {"configured": False, "default_agent": None}
+    assert client.get("/kb.guide.agents").status_code == 503
+    chat = client.post(
+        "/kb.guide.chat", json={"agent_id": "agt-1", "messages": [{"role": "user", "content": "q"}]}
+    )
+    assert chat.status_code == 503
+    assert chat.json() == {"detail": "guide-not-configured"}
+    assert captured == []  # no upstream traffic without a URL
+
+
 def test_info_configured_with_default_agent(configured, monkeypatch):
     monkeypatch.setattr(config.settings, "brigade_agent", "Scout")
     res = _client().get("/kb.guide.info")

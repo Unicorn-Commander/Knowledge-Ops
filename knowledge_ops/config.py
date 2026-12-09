@@ -183,8 +183,9 @@ class Settings(BaseModel):
     # Unicorn Brigade Guide proxy (/kb.guide.*): entitled KO users chat with
     # Brigade agents through us. The key is a secret — it travels upstream as
     # X-API-Key only and must never appear in a response body or log line.
-    # Empty key = Guide not configured (the endpoints answer 503).
-    brigade_url: str = os.getenv("KNOWLEDGE_OPS_BRIGADE_URL", "http://unicorn-brigade:8100")
+    # Empty key = Guide not configured (the endpoints answer 503). Empty URL =
+    # no upstream: the key is never sent anywhere unless the operator sets both.
+    brigade_url: str = os.getenv("KNOWLEDGE_OPS_BRIGADE_URL", "")
     brigade_key: str = os.getenv("KNOWLEDGE_OPS_BRIGADE_KEY", "")
     brigade_agent: str = os.getenv("KNOWLEDGE_OPS_BRIGADE_AGENT", "")
     # Brigade's list endpoint doesn't surface accessPolicy.key_names grants, so
