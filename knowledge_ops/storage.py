@@ -502,15 +502,27 @@ def now() -> str:
     return utcnow()
 
 
-def record_audit(actor: str, action: str, resource: str, outcome: str, details: dict[str, Any] | None = None) -> int:
-    """Append a bounded structured audit event without storing document content."""
+def record_audit(
+    actor: str,
+    action: str,
+    resource: str,
+    outcome: str,
+    details: dict[str, Any] | None = None,
+    *,
+    db: sqlite3.Connection | None = None,
+) -> int:
+    """Append a bounded structured audit event without storing document content.
+
+    Pass ``db`` to write the event inside the caller's open transaction, so the
+    event and the change it describes commit or roll back together.
+    """
     clean_details = {str(k)[:80]: str(v)[:500] for k, v in (details or {}).items()}
-    with connect() as db:
-        row = db.execute(
-            "INSERT INTO audit_events(actor, action, resource, outcome, details_json, recorded_at) VALUES (?, ?, ?, ?, ?, ?)",
-            (actor[:200], action[:120], resource[:500], outcome[:40], json_dumps(clean_details), now()),
-        )
-        return int(row.lastrowid)
+    sql = "INSERT INTO audit_events(actor, action, resource, outcome, details_json, recorded_at) VALUES (?, ?, ?, ?, ?, ?)"
+    params = (actor[:200], action[:120], resource[:500], outcome[:40], json_dumps(clean_details), now())
+    if db is not None:
+        return int(db.execute(sql, params).lastrowid)
+    with connect() as own:
+        return int(own.execute(sql, params).lastrowid)
 
 
 def migrate_verified_email_ownership(

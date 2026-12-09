@@ -4,6 +4,7 @@ import argparse
 import asyncio
 import json
 from pathlib import Path
+import sqlite3
 
 from . import federation
 from .authorization import system_principal
@@ -13,6 +14,12 @@ from .memory_quality import run_due_refresh_jobs
 from .metrics import record_metric, render_metric_chart
 from .maintenance import create_backup, reindex_wiki, restore_and_verify
 from .operations import operations_snapshot, worker_readiness
+from .rescope_legacy import (
+    DEFAULT_ACTOR,
+    parse_mapping,
+    purge_tombstoned_vectors,
+    rescope_legacy,
+)
 from .retag_legacy import retag_legacy
 from .storage import init_db
 from .worker import run_worker
@@ -94,6 +101,17 @@ def main() -> None:
     mode = p.add_mutually_exclusive_group()
     mode.add_argument("--apply", action="store_true")
     mode.add_argument("--dry-run", action="store_true")
+    p = sub.add_parser("rescope-legacy")
+    p.add_argument("--map", action="append", default=[], metavar="FROM=TO")
+    p.add_argument("--actor", default=DEFAULT_ACTOR)
+    mode = p.add_mutually_exclusive_group()
+    mode.add_argument("--apply", action="store_true")
+    mode.add_argument("--dry-run", action="store_true")
+    p = sub.add_parser("purge-tombstoned-vectors")
+    p.add_argument("--actor", default=DEFAULT_ACTOR)
+    mode = p.add_mutually_exclusive_group()
+    mode.add_argument("--apply", action="store_true")
+    mode.add_argument("--dry-run", action="store_true")
     args = parser.parse_args()
 
     if args.cmd == "init":
@@ -168,6 +186,20 @@ def main() -> None:
             ))
         except (ValueError, RuntimeError) as exc:
             raise SystemExit(f"retag-legacy: {exc}") from exc
+    elif args.cmd == "rescope-legacy":
+        try:
+            print_json(rescope_legacy(
+                parse_mapping(args.map),
+                apply=args.apply,
+                actor=args.actor,
+            ))
+        except (ValueError, RuntimeError, sqlite3.Error) as exc:
+            raise SystemExit(f"rescope-legacy: {exc}") from exc
+    elif args.cmd == "purge-tombstoned-vectors":
+        try:
+            print_json(purge_tombstoned_vectors(apply=args.apply, actor=args.actor))
+        except (ValueError, RuntimeError, sqlite3.Error) as exc:
+            raise SystemExit(f"purge-tombstoned-vectors: {exc}") from exc
 
 
 if __name__ == "__main__":

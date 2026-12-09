@@ -73,6 +73,80 @@ The backup command rejects output inside the data, wiki, or OpenWiki staging roo
 
 Before a production restore, stop API and worker writers, preserve the damaged volume for forensics, verify the archive in a disposable volume, and then follow the platform's volume replacement procedure. The repository intentionally does not automate destructive replacement of a production volume.
 
+## Legacy Scopes
+
+The read rule recognises four scopes: `global`, `personal`, `restricted` and
+`workspace:<id>`. A wiki row with any other scope, written by an install that
+predates this model, is denied to every caller, knowledge administrators
+included. Because a deletion first checks that the caller can read the row, such
+a row can be neither read nor deleted through the API, and the write path refuses
+to change an existing row's scope.
+
+`knowledge-ops operations-status` lists these rows by scope under
+`unsupported_scope_documents`. An empty object is the healthy state.
+
+```bash
+knowledge-ops rescope-legacy                       # report only
+knowledge-ops rescope-legacy --map legal=restricted --map infrastructure=global
+knowledge-ops rescope-legacy --map legal=restricted --map infrastructure=global \
+  --actor ops@example.com --apply
+```
+
+Each `--map FROM=TO` names one unsupported scope and the supported scope it
+becomes. Nothing is guessed: a scope that is not named stays as it is and is
+reported under `unmapped_unsupported`. Without `--apply` the command prints the
+plan, counts the vector points it would change, and writes nothing. If Qdrant
+cannot be reached, the plan is still printed with the error in place of the
+counts.
+
+Choose the target with care, because the write path cannot change it afterwards:
+
+- `global` makes the document readable by every reader of global documents.
+- `restricted` makes it readable by administrators and by any token that holds
+  `read:knowledge:restricted`. A restricted row that has no workspace binding is
+  readable by every such holder on the install. A restricted wiki document
+  cannot be edited or superseded, because the write path only accepts `global`
+  and `personal`; it can only be read and deleted, and only an administrator may
+  delete it. Use it as the step before a deletion or for an archive.
+
+An apply sets the `scope` payload of each live document's points in the
+`knowledge_ops_wiki` collection first, then updates SQLite and writes the audit
+events in one transaction: one `wiki.rescope_legacy` event per document and one
+`wiki.rescope_legacy.run` event for the run. If Qdrant fails part-way, SQLite is
+left untouched and a `failed` run event is recorded; some points may already
+carry the target scope, so run the command again to finish. The same holds if
+SQLite fails after Qdrant succeeded. A retry converges on the mapping given
+last. A vector point is only ever moved from the old scope, `global` or
+`restricted`; a point on `personal` or `workspace:<id>` is never touched. Rows that are already tombstoned are rescoped in SQLite
+but their vector points are left alone, because those points still hold the
+deleted text: purge them instead. Take a backup first.
+
+A governed deletion clears the document body, its versions and its full-text
+rows, but it does not remove the document's vector points. After deleting
+documents on an install that has a wiki collection in Qdrant, remove what is
+left:
+
+```bash
+knowledge-ops purge-tombstoned-vectors            # counts points, deletes nothing
+knowledge-ops purge-tombstoned-vectors --actor ops@example.com --apply
+```
+
+It considers only rows whose lifecycle state is `tombstoned`, and deletes, in the
+`knowledge_ops_wiki` collection only, the points that belong to that row's exact
+stored path: at least one of the payload keys `wikipath`, `path` and
+`source_file` names it, and none of them names anything else. It does not match
+path variants or document ids. The cost of being this strict is that points
+indexed under a different path form, or with path keys that disagree, are left in
+place; the document then shows up as tombstoned with no points. Each purged
+document gets a `wiki.purge_tombstoned_vectors` audit event.
+
+One case is not covered. When a deleted path is published again by a receiver,
+the tombstoned row is archived under another path and the live document takes
+the original one. The purge then finds nothing for the archived row, and any old
+vector points still sit under the live path, mixed with the new document's.
+They stay searchable until that path is reindexed. Reindex it, or run the purge
+before the path is published again.
+
 ## Identity Ownership
 
 For OIDC callers, stable token `sub` is the authoritative personal owner. An
