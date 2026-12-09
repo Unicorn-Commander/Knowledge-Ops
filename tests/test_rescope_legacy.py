@@ -153,6 +153,8 @@ class FakeQdrant:
 
     def match(self, payload: dict, flt: dict) -> bool:
         def condition(clause: dict) -> bool:
+            if "is_empty" in clause:
+                return payload.get(clause["is_empty"]["key"]) in (None, [])
             if "key" not in clause:
                 return self.match(payload, clause)
             wanted = clause["match"]
@@ -503,6 +505,94 @@ def test_tombstoned_rows_are_rescoped_in_sqlite_but_their_points_are_never_widen
     assert fake.writes == []
 
 
+def test_a_point_whose_path_keys_disagree_or_sits_on_a_private_scope_is_never_touched(tmp_path, monkeypatch):
+    _settings(tmp_path, monkeypatch)
+    _insert()
+    import knowledge_ops.rescope_legacy as rescope
+
+    mixed = {"wikipath": "openwiki/legal/one.md", "path": "openwiki/legal/one.md",
+             "source_file": "legal/one.md", "scope": "legal", "chunk_index": 0}
+    private = {"wikipath": "legal/one.md", "path": "legal/one.md",
+               "source_file": "legal/one.md", "scope": "personal", "chunk_index": 1}
+    only_one_key = {"wikipath": "legal/one.md", "scope": "legal", "chunk_index": 2}
+    fake = FakeQdrant(monkeypatch, rescope, {
+        "knowledge_ops_wiki": _points("legal/one.md", "legal", 2) + [mixed, private, only_one_key],
+    })
+
+    result = rescope.rescope_legacy({"legal": "global"}, apply=True, actor="operator")
+
+    assert result["qdrant"]["points"] == 3  # the two ordinary points and the one-key point
+    assert mixed["scope"] == "legal"  # names another document in two of three keys
+    assert private["scope"] == "personal"  # never widened, whatever the path says
+    assert only_one_key["scope"] == "global"  # absent keys are fine, disagreeing keys are not
+
+    # The same rule guards the deletion.
+    from knowledge_ops.authorization import system_principal
+    from knowledge_ops.wiki import tombstone_doc
+
+    tombstone_doc("l1", principal=system_principal(), reason="retention request")
+    purged = rescope.purge_tombstoned_vectors(apply=True, actor="operator")
+
+    assert purged["points"] == 4  # two ordinary, the private one, the one-key one
+    assert fake.points["knowledge_ops_wiki"] == [mixed]
+
+
+def test_sqlite_failure_after_qdrant_is_audited_and_reported(tmp_path, monkeypatch):
+    _settings(tmp_path, monkeypatch)
+    _insert()
+    import sqlite3
+
+    import knowledge_ops.rescope_legacy as rescope
+
+    fake = FakeQdrant(monkeypatch, rescope, {"knowledge_ops_wiki": _points("legal/one.md", "legal", 2)})
+
+    def _locked(*_args, **_kwargs):
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(rescope, "_apply_sqlite", _locked)
+    before = _scopes()
+    with pytest.raises(RuntimeError, match="2 vector point.s. already carry the target"):
+        rescope.rescope_legacy({"legal": "restricted"}, apply=True, actor="operator")
+
+    assert _scopes() == before
+    assert fake.scopes("legal/one.md") == ["restricted"] * 2
+    assert _audits("wiki.rescope_legacy.run") == [
+        {
+            "actor": "operator",
+            "resource": "legal->restricted",
+            "outcome": "failed",
+            "details": {"stage": "sqlite", "error": "OperationalError", "qdrant_points": "2"},
+        }
+    ]
+
+
+def test_dry_run_still_prints_the_plan_when_qdrant_is_unreachable(tmp_path, monkeypatch):
+    _settings(tmp_path, monkeypatch)
+    _insert()
+    import knowledge_ops.rescope_legacy as rescope
+
+    FakeQdrant(monkeypatch, rescope, {"knowledge_ops_wiki": []}, fail_after_writes=0)
+
+    class _Down:
+        def __init__(self, **_kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            return False
+
+        async def post(self, url, json=None):
+            raise rescope.httpx.ConnectError("no route")
+
+    monkeypatch.setattr(rescope.httpx, "AsyncClient", lambda **kwargs: _Down(**kwargs))
+    result = rescope.rescope_legacy({"legal": "restricted"})
+
+    assert result["would_update"] == 2
+    assert result["qdrant"] == {"enabled": True, "error": "Qdrant request failed (ConnectError)"}
+
+
 def test_missing_wiki_collection_is_an_error_not_a_silent_skip(tmp_path, monkeypatch):
     _settings(tmp_path, monkeypatch)
     _insert()
@@ -550,7 +640,6 @@ def test_purge_deletes_only_the_exact_paths_of_tombstoned_documents(tmp_path, mo
     assert dry == {
         "mode": "dry-run",
         "tombstoned_documents": 2,
-        "skipped_live_path": 0,
         "enabled": True,
         "collections": ["knowledge_ops_wiki"],
         "documents_with_points": 1,
@@ -635,7 +724,6 @@ def test_purge_without_qdrant_reports_disabled(tmp_path, monkeypatch):
     assert purge_tombstoned_vectors(apply=True) == {
         "mode": "apply",
         "tombstoned_documents": 1,
-        "skipped_live_path": 0,
         "enabled": False,
         "collections": [],
         "documents_with_points": 0,

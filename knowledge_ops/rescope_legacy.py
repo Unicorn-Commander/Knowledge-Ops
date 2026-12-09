@@ -13,8 +13,10 @@ becomes. It also removes the vector projection of documents that were deleted
 through the governed path, because that deletion does not reach Qdrant.
 
 Both commands match vector points by the document's exact stored path and by
-nothing else. A looser match (path variants, document ids) could reach the
-points of another, live document, and for a deletion that is not recoverable.
+nothing else: at least one path key of the payload must name it and no path key
+may name anything different. A looser match (path variants, document ids, one
+key out of several) could reach the points of another, live document, and for
+a deletion that is not recoverable.
 """
 
 from __future__ import annotations
@@ -171,9 +173,20 @@ def build_plan(mapping: Mapping[str, str]) -> RescopePlan:
     )
 
 
-def _document_filter(path: str) -> dict[str, Any]:
-    """Match the vector points whose payload names exactly this stored path."""
-    return {"should": [{"key": key, "match": {"value": path}} for key in _PATH_KEYS]}
+def _document_conditions(path: str) -> list[dict[str, Any]]:
+    """Conditions, to be AND-ed, for "this point belongs to exactly this stored path".
+
+    At least one path key names the path, and every path key is either that path
+    or absent. A point whose keys disagree (say ``wikipath`` of one document and
+    ``source_file`` of another) matches nothing and is left alone.
+    """
+    names_it = [{"key": key, "match": {"value": path}} for key in _PATH_KEYS]
+    conditions: list[dict[str, Any]] = [{"should": names_it}]
+    conditions.extend(
+        {"should": [{"key": key, "match": {"value": path}}, {"is_empty": {"key": key}}]}
+        for key in _PATH_KEYS
+    )
+    return conditions
 
 
 def _wiki_collections() -> list[str]:
@@ -214,11 +227,13 @@ async def sync_qdrant_scopes(
 ) -> dict[str, Any]:
     """Bring each live row's vector points to its target scope.
 
-    A point is touched when it names the row's exact path and its ``scope``
-    payload is anything other than the target. Matching on "not the target"
-    rather than "the old scope" makes a retry converge even after a partial
-    failure or a changed mapping. Tombstoned rows are skipped: their points
-    still hold deleted text and must be purged, never widened.
+    A point is touched when it belongs to the row's exact path and its ``scope``
+    payload is the row's old scope or the other target. Selecting "one of these,
+    and not yet the target" rather than "the old scope" makes a retry converge
+    even after a partial failure or a changed mapping, and it can never move a
+    point that sits on ``personal`` or ``workspace:<id>``. Tombstoned rows are
+    skipped: their points still hold deleted text and must be purged, never
+    widened.
     """
     rows = tuple(rows)
     live = [row for row in rows if not row.tombstoned]
@@ -237,7 +252,10 @@ async def sync_qdrant_scopes(
     async with httpx.AsyncClient(timeout=20) as client:
         for row in live:
             flt = {
-                "must": [_document_filter(row.path)],
+                "must": [
+                    *_document_conditions(row.path),
+                    {"key": "scope", "match": {"any": [row.scope, *TARGET_SCOPES]}},
+                ],
                 "must_not": [{"key": "scope", "match": {"value": row.target}}],
             }
             matched = 0
@@ -318,7 +336,11 @@ def rescope_legacy(
     }
     if not apply:
         result["would_update"] = len(plan.rows)
-        result["qdrant"] = _run_qdrant(sync_qdrant_scopes(plan.rows, apply=False))
+        try:
+            result["qdrant"] = _run_qdrant(sync_qdrant_scopes(plan.rows, apply=False))
+        except RuntimeError as exc:
+            # The plan is still worth printing when Qdrant cannot be asked.
+            result["qdrant"] = {"enabled": True, "error": str(exc)}
         return result
     if not actor:
         raise ValueError("actor must not be empty")
@@ -343,7 +365,29 @@ def rescope_legacy(
             f"{exc}; SQLite was not changed. Some vector points may already carry "
             "the target scope: run the command again to finish."
         ) from exc
-    result["updated"] = _apply_sqlite(plan, actor, int(result["qdrant"]["points"]))
+    try:
+        result["updated"] = _apply_sqlite(plan, actor, int(result["qdrant"]["points"]))
+    except (sqlite3.Error, ValueError) as exc:
+        # The transaction rolled back, events included, but Qdrant already moved.
+        try:
+            record_audit(
+                actor,
+                "wiki.rescope_legacy.run",
+                plan.label,
+                "failed",
+                {
+                    "stage": "sqlite",
+                    "error": type(exc).__name__,
+                    "qdrant_points": result["qdrant"]["points"],
+                },
+            )
+        except sqlite3.Error:
+            pass
+        raise RuntimeError(
+            f"SQLite update failed ({exc}); no row was changed, but "
+            f"{result['qdrant']['points']} vector point(s) already carry the target "
+            "scope: run the command again to finish."
+        ) from exc
     return result
 
 
@@ -357,7 +401,7 @@ async def _purge_points(
     collections = _wiki_collections()
     async with httpx.AsyncClient(timeout=20) as client:
         for doc_id, path in documents:
-            flt = _document_filter(path)
+            flt = {"must": _document_conditions(path)}
             found = 0
             for collection in collections:
                 count = await _count(client, collection, flt)
@@ -381,29 +425,22 @@ def purge_tombstoned_vectors(
 
     The governed deletion clears the SQLite body, its versions and its full-text
     rows, but it does not reach Qdrant. This removes what is left there, in the
-    wiki collection only. A point is deleted when its payload names the exact
-    stored path of a tombstoned row. A tombstoned row whose path a live row also
-    holds is skipped. A dry run counts the points and deletes nothing.
+    wiki collection only. A point is deleted when it belongs to the exact stored
+    path of a tombstoned row (see ``_document_conditions``). ``wiki_docs.path`` is
+    unique, so no live row shares that path. A dry run counts the points and
+    deletes nothing.
     """
     actor = str(actor or "").strip()
     with _read_only_connect() as db:
-        live_paths = {
-            str(row["path"])
-            for row in db.execute(
-                "SELECT path FROM wiki_docs WHERE lifecycle_state != 'tombstoned'"
-            )
-        }
-        tombstoned = [
+        documents = [
             (str(row["id"]), str(row["path"]))
             for row in db.execute(
                 "SELECT id, path FROM wiki_docs WHERE lifecycle_state='tombstoned' ORDER BY id"
             )
         ]
-    documents = [(doc_id, path) for doc_id, path in tombstoned if path not in live_paths]
     result: dict[str, Any] = {
         "mode": "apply" if apply else "dry-run",
-        "tombstoned_documents": len(tombstoned),
-        "skipped_live_path": len(tombstoned) - len(documents),
+        "tombstoned_documents": len(documents),
         "enabled": bool(settings.enable_qdrant),
         "collections": [],
         "documents_with_points": 0,
@@ -421,13 +458,17 @@ def purge_tombstoned_vectors(
         # Also after a failure part-way: what was deleted is still recorded.
         if apply:
             for doc_id, path, count in purged:
-                record_audit(
-                    actor,
-                    "wiki.purge_tombstoned_vectors",
-                    path,
-                    "success",
-                    {"doc_id": doc_id, "points": count, "collection": WIKI_COLLECTION},
-                )
+                try:
+                    record_audit(
+                        actor,
+                        "wiki.purge_tombstoned_vectors",
+                        path,
+                        "success",
+                        {"doc_id": doc_id, "points": count, "collection": WIKI_COLLECTION},
+                    )
+                except sqlite3.Error:
+                    # Never let a failed audit write hide the Qdrant error.
+                    break
     result.update(
         {
             "documents_with_points": len(purged),
