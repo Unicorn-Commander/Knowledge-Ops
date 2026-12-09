@@ -1,13 +1,12 @@
 """Read-only FalkorDB (graph) adapter.
 
-Backing store on bigboy: ``unicorn-falkordb:6379`` (RedisGraph protocol).
-We query named graphs (default ``brigade_global``) with ``GRAPH.RO_QUERY`` so the
-adapter can NEVER mutate the graph. It is disabled by default and degrades to an
-empty result on any connection/parse error, so an unreachable store never crashes
-a federated search.
+We query named graphs (default ``brigade_global``) with ``GRAPH.RO_QUERY``
+(RedisGraph protocol) so the adapter can NEVER mutate the graph. It is
+disabled by default and degrades to an empty result on any connection/parse
+error, so an unreachable store never crashes a federated search.
 
 Enable with ``KNOWLEDGE_OPS_ENABLE_FALKORDB=1`` and point
-``KNOWLEDGE_OPS_FALKORDB_URL`` at the store (e.g. ``redis://unicorn-falkordb:6379``
+``KNOWLEDGE_OPS_FALKORDB_URL`` at the store (e.g. ``redis://graph-host:6379``
 in-network, or ``redis://<host>:6380`` for the published port).
 """
 
@@ -35,11 +34,7 @@ def classify_graph(graph: str) -> tuple[str, str]:
     personal = re.search(r"__([a-z0-9.-]+)_personal$", lower)
     if personal:
         return "personal", personal.group(1)
-    org_global = {
-        "brigade_global", "brigade_knowledge", "agent_meeting_ops_canonical",
-        "contact_ops__magic_unicorn_inc", "majiks_research",
-    }
-    if lower in org_global:
+    if lower in settings.falkordb_global_graphs:
         return "global", "magic-unicorn"
     return "restricted", graph
 

@@ -129,7 +129,7 @@ def test_list_sources_expands_configured_live_sources(monkeypatch):
     monkeypatch.setattr(config.settings, "enable_qdrant", True)
     monkeypatch.setattr(config.settings, "qdrant_collections", ["meeting_transcripts", "crisis_evidence"])
     monkeypatch.setattr(config.settings, "enable_falkordb", True)
-    monkeypatch.setattr(config.settings, "falkordb_graphs", ["brigade_global", "contact_ops__magic_unicorn_inc"])
+    monkeypatch.setattr(config.settings, "falkordb_graphs", ["brigade_global", "contacts"])
     monkeypatch.setattr(config.settings, "rest_sources", [{"name": "center_deep_catalogue", "url": "https://verify.centerdeep.online/api/v1/catalogue/quick-search"}])
     monkeypatch.setattr(config.settings, "postgres_sources", [{"name": "accounting_ops", "dsn": "postgresql://example/db", "sql": "select 1"}])
 
@@ -137,7 +137,7 @@ def test_list_sources_expands_configured_live_sources(monkeypatch):
     assert {
         "qdrant:meeting_transcripts",
         "qdrant:crisis_evidence",
-        "falkordb:contact_ops__magic_unicorn_inc",
+        "falkordb:contacts",
         "rest:center_deep_catalogue",
         "postgres:accounting_ops",
     } <= names

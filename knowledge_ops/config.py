@@ -91,13 +91,13 @@ class Settings(BaseModel):
     api_require_auth: bool = os.getenv("KNOWLEDGE_OPS_API_REQUIRE_AUTH", "1") == "1"
     api_oidc_jwks_url: str = os.getenv(
         "KNOWLEDGE_OPS_API_OIDC_JWKS_URL",
-        "https://auth.magicunicorn.dev/realms/uchub/protocol/openid-connect/certs",
+        "https://auth.example.com/realms/example/protocol/openid-connect/certs",
     )
     api_expected_audience: str = os.getenv("KNOWLEDGE_OPS_API_AUDIENCE", "knowledge-ops")
     api_trusted_issuers: list[str] = Field(default_factory=lambda: [
         i.strip() for i in os.getenv(
             "KNOWLEDGE_OPS_API_TRUSTED_ISSUERS",
-            "https://auth.magicunicorn.dev/realms/uchub",
+            "https://auth.example.com/realms/example",
         ).split(",") if i.strip()
     ])
     api_default_oidc_scopes: list[str] = Field(default_factory=lambda: [
@@ -166,9 +166,19 @@ class Settings(BaseModel):
         "KNOWLEDGE_OPS_CDR_LOG_PATH", "ops/self-hosted-stack-releases-log.md"
     )
 
-    # FalkorDB (graph) — read-only. Backing store on bigboy: unicorn-falkordb:6379.
-    falkordb_url: str = os.getenv("KNOWLEDGE_OPS_FALKORDB_URL", "redis://unicorn-falkordb:6379")
+    # FalkorDB (graph) — read-only. The default host is a placeholder; point
+    # KNOWLEDGE_OPS_FALKORDB_URL at your own graph store.
+    falkordb_url: str = os.getenv("KNOWLEDGE_OPS_FALKORDB_URL", "redis://graph-host:6379")
     falkordb_graph: str = os.getenv("KNOWLEDGE_OPS_FALKORDB_GRAPH", "brigade_global")
+    # Graph names that adapters.falkordb.classify_graph() treats as org-global
+    # (scope=global). Neutral defaults; deployments whose stores use their own
+    # graph names set this explicitly (e.g. in their compose override).
+    falkordb_global_graphs: frozenset[str] = Field(default_factory=lambda: frozenset(
+        g.strip().lower() for g in os.getenv(
+            "KNOWLEDGE_OPS_FALKORDB_GLOBAL_GRAPHS",
+            "brigade_global,brigade_knowledge,agent_meeting_ops_canonical,contacts,research",
+        ).split(",") if g.strip()
+    ))
 
     # Unicorn Brigade Guide proxy (/kb.guide.*): entitled KO users chat with
     # Brigade agents through us. The key is a secret — it travels upstream as
@@ -203,12 +213,12 @@ class Settings(BaseModel):
     # Legacy compatibility setting retained for callers of brigade_auth's older
     # helper. The HTTP-MCP /mcp route always validates a Brigade JWT now.
     mcp_require_jwt: bool = os.getenv("KNOWLEDGE_OPS_MCP_REQUIRE_JWT", "0") == "1"
-    mcp_jwks_url: str = os.getenv("KNOWLEDGE_OPS_MCP_JWKS_URL", "https://brigade.magicunicorn.dev/.well-known/jwks.json")
+    mcp_jwks_url: str = os.getenv("KNOWLEDGE_OPS_MCP_JWKS_URL", "https://brigade.example.com/.well-known/jwks.json")
     mcp_expected_audience: str = os.getenv("KNOWLEDGE_OPS_MCP_AUDIENCE", "knowledge-ops")
     mcp_trusted_issuers: list[str] = Field(default_factory=lambda: [
         i.strip() for i in os.getenv(
             "KNOWLEDGE_OPS_MCP_TRUSTED_ISSUERS",
-            "https://brigade.magicunicorn.dev,https://brigade.unicorncommander.ai",
+            "https://brigade.example.com",
         ).split(",") if i.strip()
     ])
     mcp_jwks_ttl: int = int(os.getenv("KNOWLEDGE_OPS_MCP_JWKS_TTL", "3600"))

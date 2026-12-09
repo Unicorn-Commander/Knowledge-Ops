@@ -51,3 +51,57 @@ def test_metric_chart(tmp_path, monkeypatch):
     svg = render_metric_chart("latency")
     assert "<svg" in svg
     assert "latency" in svg
+
+
+def test_config_defaults_carry_no_internal_hostnames(tmp_path):
+    """KO-NEUTRAL-DEFAULTS-1: a fresh install must not inherit our hosts.
+
+    Runs in a subprocess with a scrubbed environment: scalar Settings fields
+    freeze their env read when knowledge_ops.config is imported, so swapping
+    os.environ in-process cannot prove the shipped default.
+    """
+    import os
+    import subprocess
+    import sys
+    import textwrap
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parent.parent
+    script = textwrap.dedent(
+        """
+        from knowledge_ops.config import Settings
+
+        defaults = Settings()
+        blob = "\\n".join([
+            defaults.api_oidc_jwks_url,
+            ",".join(defaults.api_trusted_issuers),
+            defaults.mcp_jwks_url,
+            ",".join(defaults.mcp_trusted_issuers),
+            defaults.falkordb_url,
+            defaults.falkordb_graph,
+            ",".join(defaults.falkordb_graphs),
+            ",".join(sorted(defaults.falkordb_global_graphs)),
+        ])
+        for fragment in (
+            "magicunicorn",
+            "unicorncommander",
+            "unicorn-falkordb",
+            "magic_unicorn_inc",
+            "majiks_research",
+        ):
+            assert fragment not in blob, f"default still carries {fragment!r}: {blob}"
+        """
+    )
+    env = {
+        "PATH": os.environ.get("PATH", ""),
+        "HOME": str(tmp_path),
+        "PYTHONPATH": str(root),
+    }
+    result = subprocess.run(
+        [sys.executable, "-c", script],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert result.returncode == 0, result.stderr
