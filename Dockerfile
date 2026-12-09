@@ -8,6 +8,14 @@ FROM python:3.12.14-alpine3.23@sha256:167bc85084c9df34480efc26b4528fb68feaa8a791
 # a pin that goes stale fails this step loudly: bump it to the repository's.
 RUN apk add --no-cache libuuid=2.41.6-r1 musl=1.2.5-r24 musl-utils=1.2.5-r24 zlib=1.4-r0
 
+# 2026-12-08 (KO-VULN-APK-1): the base digest above predates the December Alpine
+# advisories (busybox 1.37.0-r30 -> r31, krb5-libs 1.22.1-r0 -> 1.22.3-r0, 23 HIGH)
+# and the newest python:3.12.14-alpine3.23 rebuild (2026-09-21) still carries the
+# vulnerable packages, so no digest bump clears the scan. Upgrade every installed
+# OS package to the repository's current version at build time. This step stays
+# AFTER the pinned add above so the pins cannot downgrade what the upgrade fixes.
+RUN apk upgrade --no-cache
+
 ENV PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
     PIP_NO_CACHE_DIR=1 \
