@@ -551,9 +551,9 @@ def test_mcp_jwt_verifies_signature_audience_and_issuer(tmp_path, monkeypatch):
 
 def test_mcp_empty_trusted_issuer_list_rejects_every_token(tmp_path, monkeypatch):
     """KO-EMPTY-ISSUERS-1 (MCP path): KNOWLEDGE_OPS_MCP_TRUSTED_ISSUERS="" or
-    "," parses to [] — that must reject every token, not skip the issuer check.
-    A token that is otherwise valid (right key, aud, claims) is refused 401,
-    and require_tool_principal fails the same way."""
+    "," parses to [], and that must reject every token, not skip the issuer
+    check. A token that is otherwise valid (right key, aud, claims) is refused
+    401, and require_tool_principal fails the same way."""
     import jwt as pyjwt
     from cryptography.hazmat.primitives.asymmetric import rsa
 

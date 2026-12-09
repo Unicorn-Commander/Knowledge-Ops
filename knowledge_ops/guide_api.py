@@ -57,14 +57,14 @@ def _brigade_base() -> str:
 
 
 def _configured() -> bool:
-    return bool(settings.brigade_key.strip())
+    # Both parts must be present: with an unset URL there is no upstream to send
+    # the key to, so a key alone is not configured, and /kb.guide.info and the
+    # call routes can never drift apart (KO-EMPTY-ISSUERS-1 follow-up).
+    return bool(settings.brigade_key.strip() and settings.brigade_url.strip())
 
 
 def _require_configured() -> None:
-    # Both parts must be present: with an unset URL there is no upstream to send
-    # the key to, so a key alone must not count as configured — and no Brigade
-    # call may ever be made without a URL (KO-EMPTY-ISSUERS-1 follow-up).
-    if not (settings.brigade_key.strip() and settings.brigade_url.strip()):
+    if not _configured():
         raise HTTPException(status_code=503, detail="guide-not-configured")
 
 
@@ -215,13 +215,13 @@ class GuideChatRequest(BaseModel):
 def kb_guide_info(principal: GuidePrincipal) -> dict:
     """Whether the Guide is wired up, and the configured default agent.
 
-    Cheap and local — no upstream call, and (like every response here) never
-    the key itself. ``configured`` mirrors the gate the call routes apply, so a
-    key without a URL (no upstream to reach) still reports the Guide as off.
+    Cheap and local, no upstream call, and (like every response here) never the
+    key itself. ``configured`` reuses the same predicate the call routes gate on,
+    so a key without a URL (no upstream to reach) reports the Guide as off.
     """
     principal.require("read:knowledge")
     return {
-        "configured": bool(settings.brigade_key.strip() and settings.brigade_url.strip()),
+        "configured": _configured(),
         "default_agent": settings.brigade_agent.strip() or None,
     }
 

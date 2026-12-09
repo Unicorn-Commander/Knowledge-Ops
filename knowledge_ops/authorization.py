@@ -269,9 +269,11 @@ def verify_oidc_jwt(token: str) -> dict[str, Any]:
     import jwt as pyjwt
 
     if not settings.api_trusted_issuers:
-        # Fail closed: no trusted API issuer configured means no token can be
-        # verified. Never hand pyjwt an empty list — that disables its issuer
-        # check (KO-EMPTY-ISSUERS-1).
+        # Fail closed: with no trusted API issuer configured, no token can be
+        # verified (KO-EMPTY-ISSUERS-1). The check is not a belt for pyjwt:
+        # pyjwt 2.15.0 raises InvalidIssuerError for an empty issuer container,
+        # so it is only ``issuer=None`` that skips issuer verification. The old
+        # ``or None`` default coercion, not an empty list, was the fail-open.
         raise AuthorizationError("no trusted API issuers configured")
 
     try:
@@ -310,9 +312,11 @@ def principal_from_authorization(authorization: str | None, *, require_auth: boo
         raise AuthorizationError("malformed bearer token") from exc
     issuer = str(unverified.get("iss") or "")
     if not settings.mcp_trusted_issuers and not settings.api_trusted_issuers:
-        # Fail closed: no trusted issuer configured at all means every token is
-        # rejected. Never fall through to the verifiers with empty allowlists —
-        # pyjwt skips issuer validation for an empty list (check fails open).
+        # Fail closed: with no trusted issuer configured on either path, every
+        # token is rejected (KO-EMPTY-ISSUERS-1). Guarding the MCP path matters
+        # because verify_brigade_jwt performs its issuer match in application
+        # code, and this gate is what keeps the API path from reaching the OIDC
+        # verifier with an empty list (pyjwt 2.15.0 would raise there, not skip).
         raise AuthorizationError("no trusted issuers configured")
     if issuer in settings.mcp_trusted_issuers:
         try:

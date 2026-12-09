@@ -140,9 +140,9 @@ def test_oidc_identity_is_signature_audience_and_issuer_verified(monkeypatch):
 def test_api_empty_trusted_issuer_lists_reject_every_token(monkeypatch):
     """KO-EMPTY-ISSUERS-1 (API path): both trusted-issuer lists empty (e.g.
     KNOWLEDGE_OPS_API_TRUSTED_ISSUERS="" and ..._MCP_...=",") must reject every
-    token — pyjwt's issuer check is disabled for an empty list, so the routing
-    layer fails closed before any verifier runs, and the OIDC verifier itself
-    refuses to verify with no trusted issuer."""
+    token. pyjwt 2.15.0 raises InvalidIssuerError for an empty issuer container;
+    only issuer=None (the old `or None` coercion) skips the check, so both the
+    routing gate and the OIDC verifier fail closed on their own."""
     import jwt as pyjwt
     from cryptography.hazmat.primitives.asymmetric import rsa
     import knowledge_ops.authorization as auth
@@ -167,7 +167,7 @@ def test_api_empty_trusted_issuer_lists_reject_every_token(monkeypatch):
             "iat": current, "exp": current + 300,
         }, key, algorithm="RS256", headers={"kid": "oidc-test"})
 
-    # both lists parse to [] from "" and "," — the exact reported misconfig
+    # both lists parse to [] from "" and ","; the exact reported misconfig
     for raw_api, raw_mcp in (("", ""), ("", ","), (",", ",")):
         monkeypatch.setattr(config.settings, "api_trusted_issuers",
                             [i.strip() for i in raw_api.split(",") if i.strip()])
@@ -177,11 +177,8 @@ def test_api_empty_trusted_issuer_lists_reject_every_token(monkeypatch):
         for issuer in ("https://issuer.test", "https://brigade.test"):
             with pytest.raises(AuthorizationError, match="no trusted issuers"):
                 auth.principal_from_authorization(f"Bearer {mint(issuer)}")
-        # the OIDC verifier itself refuses to verify with an empty list
-        with pytest.raises(AuthorizationError, match="no trusted API issuers"):
-            auth.verify_oidc_jwt(mint("https://issuer.test"))
-        # and it refuses to skip issuer checking on a token that is otherwise valid
-        # (signed by the configured key, correct aud, all required claims present)
+        # the OIDC verifier itself refuses to verify with an empty list, even
+        # for a token that is otherwise valid (right key, aud, all required claims)
         with pytest.raises(AuthorizationError, match="no trusted API issuers"):
             auth.verify_oidc_jwt(mint("https://issuer.test"))
     # a non-empty list restores the normal path for the same token
@@ -193,7 +190,7 @@ def test_api_empty_trusted_issuer_lists_reject_every_token(monkeypatch):
 
 def test_api_mcp_only_issuers_do_not_open_oidc_path(monkeypatch):
     """KO-EMPTY-ISSUERS-1 (API path): MCP issuers are configured but the API
-    issuer list is empty — an OIDC-shaped token must not fall through to
+    issuer list is empty; an OIDC-shaped token must not fall through to
     verification with issuer checking disabled."""
     import jwt as pyjwt
     from cryptography.hazmat.primitives.asymmetric import rsa

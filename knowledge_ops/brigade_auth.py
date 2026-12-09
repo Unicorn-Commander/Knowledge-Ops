@@ -120,7 +120,8 @@ def verify_brigade_jwt(token: Optional[str]) -> dict:
         raise AuthError("invalid_token") from exc
 
     # Fail closed: an empty (or unset) trusted-issuer list means no issuer is
-    # trusted, so every token is rejected — never "issuer check skipped".
+    # trusted, so every token is rejected; the issuer check is never skipped
+    # (KO-EMPTY-ISSUERS-1).
     iss = claims.get("iss")
     if not settings.mcp_trusted_issuers or iss not in settings.mcp_trusted_issuers:
         raise AuthError("untrusted_issuer")
