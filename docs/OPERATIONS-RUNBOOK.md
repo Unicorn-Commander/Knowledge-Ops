@@ -73,6 +73,48 @@ The backup command rejects output inside the data, wiki, or OpenWiki staging roo
 
 Before a production restore, stop API and worker writers, preserve the damaged volume for forensics, verify the archive in a disposable volume, and then follow the platform's volume replacement procedure. The repository intentionally does not automate destructive replacement of a production volume.
 
+## Legacy Scopes
+
+The read rule recognises four scopes: `global`, `personal`, `restricted` and
+`workspace:<id>`. A wiki row with any other scope, written by an install that
+predates this model, is denied to every caller, knowledge administrators
+included. Because a deletion first checks that the caller can read the row, such
+a row can be neither read nor deleted through the API, and the write path refuses
+to change an existing row's scope.
+
+`knowledge-ops operations-status` lists these rows by scope under
+`unsupported_scope_documents`. An empty object is the healthy state.
+
+```bash
+knowledge-ops rescope-legacy                       # report only
+knowledge-ops rescope-legacy --map legal=restricted --map infrastructure=global
+knowledge-ops rescope-legacy --map legal=restricted --map infrastructure=global \
+  --actor ops@example.com --apply
+```
+
+Each `--map FROM=TO` names one unsupported scope and the supported scope it
+becomes. `TO` is `global` (every reader) or `restricted` (administrators and
+holders of `read:knowledge:restricted`). Nothing is guessed: a scope that is not
+named stays as it is and is reported under `unmapped_unsupported`. Without
+`--apply` the command prints the plan and writes nothing. An apply updates the
+wiki collection's `scope` payload in Qdrant first, then SQLite in one
+transaction, and records one `wiki.rescope_legacy` audit event per mapped scope.
+Take a backup first. Run it once the API and worker are on a release that has
+this command.
+
+A governed deletion clears the document body, its versions and its full-text
+rows, but it does not remove the document's vector points. After deleting
+documents on an install that has a wiki collection in Qdrant, remove what is
+left:
+
+```bash
+knowledge-ops purge-tombstoned-vectors            # counts points, deletes nothing
+knowledge-ops purge-tombstoned-vectors --actor ops@example.com --apply
+```
+
+It looks only at documents whose lifecycle state is `tombstoned` and only at the
+`knowledge_ops_wiki` collection.
+
 ## Identity Ownership
 
 For OIDC callers, stable token `sub` is the authoritative personal owner. An

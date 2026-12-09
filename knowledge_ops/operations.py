@@ -682,6 +682,10 @@ def operations_snapshot() -> dict[str, Any]:
             str(row["status"]): int(row["count"])
             for row in db.execute("SELECT status, count(*) AS count FROM deletion_outbox GROUP BY status")
         }
+        # Imported here: rescope_legacy pulls in the maintenance module.
+        from .rescope_legacy import unsupported_scope_counts
+
+        unsupported_scopes = unsupported_scope_counts(db)
     readiness = worker_readiness()
     return {
         "worker": readiness,
@@ -689,4 +693,6 @@ def operations_snapshot() -> dict[str, Any]:
         "deletion_outbox": outbox,
         "deletion_tasks": list_deletion_tasks(limit=100),
         "sources": list_source_health(),
+        # Wiki rows no caller can read or delete; see `knowledge-ops rescope-legacy`.
+        "unsupported_scope_documents": unsupported_scopes,
     }
